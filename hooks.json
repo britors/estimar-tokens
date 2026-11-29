@@ -1,0 +1,29 @@
+{
+  "version": 1,
+  "hooks": {
+    "sessionStart": [
+      {
+        "type": "command",
+        "bash": "python3 \"${PLUGIN_ROOT}/skills/estimar-tokens/scripts/modo.py\" hook-inicio",
+        "powershell": "python \"${PLUGIN_ROOT}/skills/estimar-tokens/scripts/modo.py\" hook-inicio",
+        "timeoutSec": 5
+      }
+    ],
+    "userPromptSubmitted": [
+      {
+        "type": "command",
+        "bash": "python3 \"${PLUGIN_ROOT}/skills/estimar-tokens/scripts/modo.py\" hook-pedido",
+        "powershell": "python \"${PLUGIN_ROOT}/skills/estimar-tokens/scripts/modo.py\" hook-pedido",
+        "timeoutSec": 5
+      }
+    ],
+    "agentStop": [
+      {
+        "type": "command",
+        "bash": "python3 \"${PLUGIN_ROOT}/skills/estimar-tokens/scripts/modo.py\" hook-parar",
+        "powershell": "python \"${PLUGIN_ROOT}/skills/estimar-tokens/scripts/modo.py\" hook-parar",
+        "timeoutSec": 5
+      }
+    ]
+  }
+}

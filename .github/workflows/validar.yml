@@ -2,7 +2,7 @@ name: Validar
 
 on:
   push:
-    branches: [main]
+    branches: [main, copilot-vscode]
   pull_request:
 
 permissions:
@@ -13,61 +13,43 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
       - name: Scripts Python compilam
         run: python3 -m py_compile skills/estimar-tokens/scripts/*.py
+      - name: Manifestos são JSON válido e as skills têm nome igual à pasta
+        run: |
+          python3 -m json.tool plugin.json > /dev/null
+          python3 -m json.tool hooks.json > /dev/null
+          python3 -m json.tool skills/estimar-tokens/references/precos.json > /dev/null
+          for d in skills/*/; do grep -q "^name: $(basename $d)$" $d/SKILL.md; done
       - name: Modo estimativa desligado não imprime nada
         run: |
-          export HOME=$(mktemp -d)
+          export COPILOT_HOME=$(mktemp -d)
           M=skills/estimar-tokens/scripts/modo.py
-          test -z "$(echo '{"session_id":"s1"}' | python3 $M hook-inicio)"
-          test -z "$(echo '{"session_id":"s1","prompt":"x"}' | python3 $M hook-pedido)"
-          test -z "$(echo '{"session_id":"s1"}' | python3 $M hook-parar)"
-      - name: Status line grava o saldo
-        run: |
-          export HOME=$(mktemp -d)
-          echo '{"context_window":{"total_input_tokens":1000,"used_percentage":1},"rate_limits":{"five_hour":{"used_percentage":10,"resets_at":2000000000}}}' \
-            | python3 skills/estimar-tokens/scripts/statusline.py | grep -q '^5h ▊░* 10%'
-          python3 skills/estimar-tokens/scripts/saldo.py
-      - name: Manifesto do plugin
-        run: |
-          npm install -g @anthropic-ai/claude-code
-          claude plugin validate .
-      - name: Estimativa e custo real exportam Markdown
-        run: |
-          export HOME=$(mktemp -d)
-          S=skills/estimar-tokens/scripts
-          python3 $S/estimar.py --etapa "a|2|5" --contexto 100 --modelo claude-opus-5-5 --md /tmp/e.md
-          grep -q 'US\$ ' /tmp/e.md
-          mkdir -p $HOME/.claude/projects/p
-          echo '{"type":"assistant","timestamp":"2026-11-10T10:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":10,"cache_creation_input_tokens":1000,"cache_read_input_tokens":100000,"output_tokens":500,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":1000}}}}' > $HOME/.claude/projects/p/s1.jsonl
-          python3 $S/custo_real.py --sessao s1 --md /tmp/r.md
-          grep -q 'US\$ 0,04' /tmp/r.md
-          echo "{\"transcript_path\":\"$HOME/.claude/projects/p/s1.jsonl\"}" \
-            | python3 $S/statusline.py | grep -q '^sessão 101,5 mil tokens (1,5 mil novos) · US\$ 0,04$'
+          test -z "$(echo '{"sessionId":"s1"}' | python3 $M hook-inicio)"
+          test -z "$(echo '{"sessionId":"s1","prompt":"x"}' | python3 $M hook-pedido)"
+          test -z "$(echo '{"sessionId":"s1"}' | python3 $M hook-parar)"
       - name: Modo estimativa compara estimado x realizado
         run: |
-          export HOME=$(mktemp -d)
+          export COPILOT_HOME=$(mktemp -d)
           S=skills/estimar-tokens/scripts
-          echo '{"session_id":"s1","prompt":"/estimar-tokens on"}' | python3 $S/modo.py hook-pedido | grep -q ligado
-          echo '{"session_id":"s1","prompt":"corrigir bug"}' | python3 $S/modo.py hook-pedido | grep -q 'registrar s1'
-          python3 $S/estimar.py --registrar s1 --titulo "Corrigir bug" --etapa "a|2|5" --contexto 100 --modelo claude-opus-5-5
-          mkdir -p $HOME/.claude/projects/p
-          echo "{\"type\":\"assistant\",\"timestamp\":\"$(date -u -d '+1 min' +%Y-%m-%dT%H:%M:%SZ)\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":100000,\"output_tokens\":500}}}" > $HOME/.claude/projects/p/s1.jsonl
-          echo '{"session_id":"s1"}' | python3 $S/modo.py hook-parar | grep -q '"block"'
-          python3 $S/comparar.py --sessao s1 | grep -q '| Custo | US\$ 0,10 | US\$ 0,04 |'
-          test -z "$(echo '{"session_id":"s1"}' | python3 $S/modo.py hook-parar)"
-          echo '{"session_id":"s1","prompt":"/estimar-tokens off"}' | python3 $S/modo.py hook-pedido | grep -q desligado
-      - name: Setup liga o modo nas sessões novas
+          python3 $S/modo.py config on --cobranca creditos --plano pro --modelo claude-sonnet-4.6
+          echo '{"sessionId":"s1","source":"new"}' | python3 $S/modo.py hook-inicio | grep -q '"additionalContext"'
+          echo '{"session_id":"s1","prompt":"corrigir bug"}' | python3 $S/modo.py hook-pedido
+          python3 $S/estimar.py --registrar s1 --titulo "Corrigir bug" --etapa "a|2|5" --contexto 100 --md /tmp/e.md
+          grep -q 'créditos' /tmp/e.md
+          T=$COPILOT_HOME/t.jsonl
+          echo "{\"timestamp\":\"$(date -u -d '+1 min' +%Y-%m-%dT%H:%M:%SZ)\",\"data\":{\"id\":\"r1\",\"model\":\"claude-sonnet-4.6\",\"usage\":{\"input_tokens\":10,\"cache_creation_input_tokens\":1000,\"cache_read_input_tokens\":100000,\"output_tokens\":500}}}" > $T
+          echo "{\"sessionId\":\"s1\",\"transcriptPath\":\"$T\"}" | python3 $S/modo.py hook-parar | grep -q '"block"'
+          test -z "$(echo "{\"sessionId\":\"s1\",\"transcriptPath\":\"$T\"}" | python3 $S/modo.py hook-parar)"
+          python3 $S/comparar.py --sessao s1 | grep -q '| AI Credits | 9,6 créditos | 4,1 créditos |'
+          python3 $S/custo_real.py --sessao s1 --md /tmp/r.md
+          grep -q 'US\$ 0,04' /tmp/r.md
+          echo '{"sessionId":"s1","prompt":"/estimar-tokens off"}' | python3 $S/modo.py hook-pedido
+          python3 $S/modo.py status --sessao s1 | grep -q desligado
+      - name: Saldo pela franquia
         run: |
-          export HOME=$(mktemp -d)
-          M=skills/estimar-tokens/scripts/modo.py
-          python3 $M config | grep -q desligado
-          python3 $M config on | grep -q ligado
-          echo '{"session_id":"s2"}' | python3 $M hook-inicio | grep -q ligado
-          echo '{"session_id":"s2","prompt":"x"}' | python3 $M hook-pedido | grep -q 'registrar s2'
-          python3 $M config off | grep -q desligado
-          test -z "$(echo '{"session_id":"s3"}' | python3 $M hook-inicio)"
-          python3 $M status --sessao s2 | grep -q ligado
+          export COPILOT_HOME=$(mktemp -d)
+          S=skills/estimar-tokens/scripts
+          python3 $S/modo.py config --plano pro
+          python3 $S/saldo.py || test $? -eq 2
+          python3 $S/saldo.py --usado 420 | grep -q '1.080 AI Credits'

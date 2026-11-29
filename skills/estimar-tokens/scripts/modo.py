@@ -1,64 +1,42 @@
 #!/usr/bin/env python3
-"""Modo estimativa: com ele ligado, todo pedido tem estimativa antes e relatório estimado x realizado no fim.
+"""Modo estimativa no Copilot do VS Code: com ele ligado, todo pedido tem estimativa antes e relatório estimado x realizado no fim.
 
     modo.py on | off | status [--sessao ID]   # liga, desliga ou mostra o modo da sessão
-    modo.py config [on|off]                   # sessões novas começam com o modo ligado ou não
-    modo.py hook-inicio                       # hook SessionStart: aplica a configuração na sessão nova
-    modo.py hook-pedido                       # hook UserPromptSubmit: troca o modo com /estimar-tokens on|off e abre o pedido
-    modo.py hook-parar                        # hook Stop: cobra o relatório uma vez, se o pedido ainda não teve
+    modo.py config [on|off] [--cobranca creditos|premium] [--plano pro|pro+|max] [--modelo ID]
+    modo.py hook-inicio                       # hook sessionStart: aplica a configuração e injeta as instruções
+    modo.py hook-pedido                       # hook userPromptSubmitted: troca o modo com /estimar-tokens on|off e abre o pedido
+    modo.py hook-parar                        # hook agentStop: guarda o transcript e cobra o relatório uma vez
 
-O modo vale por sessão e fica em ~/.claude/estimar-tokens/modo/<sessão>.
-A configuração das sessões novas fica em ~/.claude/estimar-tokens/config.json; sem ela,
-começam desligadas, a não ser que exista o antigo ~/.claude/estimar-tokens/lembrete ou ligado.
-Cada pedido fica em ~/.claude/estimar-tokens/pedidos/<sessão>.json.
+No Copilot, a saída do hook userPromptSubmitted é descartada: as instruções entram
+uma vez, no sessionStart, e o agentStop cobra o relatório se ele faltou.
+Tudo fica em ~/.copilot/estimar-tokens/ (ou $COPILOT_HOME/estimar-tokens/):
+config.json para as sessões novas e sessoes/<sessão>.json para cada sessão.
 """
 
 import json
 import re
 import sys
-import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import comum  # noqa: E402
 
-ANTIGOS = (comum.PASTA_USUARIO / "ligado", comum.PASTA_USUARIO / "lembrete")
-CONFIG = comum.PASTA_USUARIO / "config.json"
-MODOS = comum.PASTA_USUARIO / "modo"
-PEDIDOS = comum.PASTA_USUARIO / "pedidos"
 SCRIPTS = Path(__file__).resolve().parent
 COMANDO = re.compile(r"\s*/estimar-tokens(?::estimar-tokens)?\s+(on|off)\s*$", re.IGNORECASE)
 
 
-def nome_seguro(sid):
-    return re.sub(r"[^A-Za-z0-9_-]", "_", sid)
-
-
 def ligado(sid):
-    try:
-        return bool(sid) and (MODOS / nome_seguro(sid)).read_text().strip() == "on"
-    except OSError:
-        return False
+    return bool(sid) and comum.ler_sessao(sid).get("modo") == "on"
 
 
 def ligar(sid, on):
-    MODOS.mkdir(parents=True, exist_ok=True)
-    (MODOS / nome_seguro(sid)).write_text("on" if on else "off")
+    s = comum.ler_sessao(sid)
+    s["modo"] = "on" if on else "off"
+    comum.gravar_sessao(sid, s)
 
 
 def inicia_ligado():
-    try:
-        return json.loads(CONFIG.read_text(encoding="utf-8")).get("iniciar") == "on"
-    except (OSError, ValueError, AttributeError):
-        return any(p.exists() for p in ANTIGOS)
-
-
-def configurar(on):
-    comum.PASTA_USUARIO.mkdir(parents=True, exist_ok=True)
-    CONFIG.write_text(json.dumps({"iniciar": "on" if on else "off"}), encoding="utf-8")
-    for p in ANTIGOS:
-        p.unlink(missing_ok=True)
+    return comum.ler_config().get("iniciar") == "on"
 
 
 def estado(sid):
@@ -67,126 +45,132 @@ def estado(sid):
     return "Modo estimativa desligado nesta sessão. Ligue com `/estimar-tokens on`."
 
 
-def aviso_ligado(sid):
+def instrucoes(sid):
+    unidade = "premium requests (prompts × multiplicador do modelo)" if comum.cobranca() == "premium" else "AI Credits (tokens × preço do modelo)"
     return (
-        "[estimar-tokens] Modo estimativa ligado. Antes de agir, estime o pedido com "
-        f'`python3 {SCRIPTS}/estimar.py --registrar {sid} --titulo "<pedido>" --etapa "..."` '
-        "e avise o custo. Ao terminar, mostre o estimado x realizado com "
-        f"`python3 {SCRIPTS}/comparar.py --sessao {sid}`."
+        f"[estimar-tokens] Modo estimativa ligado nesta sessão ({sid}); a cobrança configurada é em {unidade}. "
+        "Em TODO pedido do usuário: antes de agir, estime e registre com "
+        f'`python3 "{SCRIPTS}/estimar.py" --registrar {sid} --titulo "<pedido>" --etapa "descrição|chamadas|tokens novos em mil"` '
+        f'e avise o custo numa linha; veja o saldo com `python3 "{SCRIPTS}/saldo.py"`. '
+        f'Ao terminar, mostre o estimado x realizado com `python3 "{SCRIPTS}/comparar.py" --sessao {sid}`. '
+        "Siga a skill estimar-tokens. O usuário desliga com `/estimar-tokens off`."
     )
 
 
-def arquivo_pedido(sid):
-    return PEDIDOS / f"{nome_seguro(sid)}.json"
-
-
 def ler_pedido(sid):
-    try:
-        return json.loads(arquivo_pedido(sid).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    return comum.ler_sessao(sid).get("pedido")
 
 
 def gravar_pedido(sid, pedido):
-    PEDIDOS.mkdir(parents=True, exist_ok=True)
-    destino = arquivo_pedido(sid)
-    tmp = destino.with_suffix(".tmp")
-    tmp.write_text(json.dumps(pedido, ensure_ascii=False, indent=1), encoding="utf-8")
-    tmp.replace(destino)
-
-
-def saldo_resumido():
-    try:
-        r = json.loads((comum.PASTA_USUARIO / "saldo.json").read_text())
-        if time.time() - r.get("gravado_em", 0) >= 600:
-            return ""
-        partes = [
-            f"{n} {v['usado_pct']:.0f}% usado"
-            for n, v in (r.get("limites") or {}).items()
-            if v.get("usado_pct") is not None
-        ]
-        if r.get("contexto_tokens"):
-            partes.append(f"contexto {r['contexto_tokens'] / 1000:.0f} mil")
-        return " Saldo: " + ", ".join(partes) + "." if partes else ""
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
-        return ""
+    s = comum.ler_sessao(sid)
+    s["pedido"] = pedido
+    comum.gravar_sessao(sid, s)
 
 
 def entrada_hook():
     try:
-        return json.loads(sys.stdin.read() or "{}")
+        d = json.loads(sys.stdin.read() or "{}")
+        return d if isinstance(d, dict) else {}
     except ValueError:
         return {}
 
 
+def sessao_do_hook(d):
+    """O Copilot manda sessionId; o formato compatível com o VS Code, session_id."""
+    return d.get("sessionId") or d.get("session_id")
+
+
 def aplicar_config(sid):
     """Sessão sem modo gravado começa conforme a configuração (modo.py config)."""
-    if not (MODOS / nome_seguro(sid)).exists():
+    if "modo" not in comum.ler_sessao(sid):
         ligar(sid, inicia_ligado())
 
 
+def responder(obj=None):
+    """O Copilot espera um único objeto JSON no stdout; sem nada a dizer, não imprime nada."""
+    if obj:
+        print(json.dumps(obj, ensure_ascii=False))
+
+
 def hook_inicio():
-    sid = entrada_hook().get("session_id")
+    sid = sessao_do_hook(entrada_hook())
     if not sid:
         return
     aplicar_config(sid)
     if ligado(sid):
-        print(f"[estimar-tokens] {estado(sid)}")
+        responder({"additionalContext": instrucoes(sid)})
 
 
 def hook_pedido():
     d = entrada_hook()
-    sid = d.get("session_id")
+    sid = sessao_do_hook(d)
     if not sid:
         return
-    m = COMANDO.match(d.get("prompt") or "")
+    prompt = d.get("prompt") or ""
+    m = COMANDO.match(prompt)
     if m:
         ligar(sid, m.group(1).lower() == "on")
-        print(f"[estimar-tokens] {estado(sid)} Sessão: {sid}.")
         return
     aplicar_config(sid)
     if not ligado(sid):
         return
-    gravar_pedido(sid, {
-        "inicio": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S"),
-        "pedido": (d.get("prompt") or "").strip()[:200],
-    })
-    print(aviso_ligado(sid) + saldo_resumido())
+    s = comum.ler_sessao(sid)
+    s["pedido"] = {"inicio": comum.iso_de(d.get("timestamp")) or comum.agora_iso(), "pedido": prompt.strip()[:200]}
+    s["prompts"] = s.get("prompts", 0) + 1
+    comum.gravar_sessao(sid, s)
 
 
 def hook_parar():
     d = entrada_hook()
-    sid = d.get("session_id")
-    if not ligado(sid) or d.get("stop_hook_active"):
+    sid = sessao_do_hook(d)
+    if not sid:
         return
-    pedido = ler_pedido(sid)
-    if not pedido or pedido.get("relatado") or pedido.get("cobrado"):
+    transcript = d.get("transcriptPath") or d.get("transcript_path")
+    if not ligado(sid):
+        return
+    s = comum.ler_sessao(sid)
+    if transcript:
+        s["transcript"] = transcript
+    pedido = s.get("pedido")
+    if d.get("stop_hook_active") or d.get("stopHookActive") or not pedido or pedido.get("relatado") or pedido.get("cobrado"):
+        comum.gravar_sessao(sid, s)
         return
     pedido["cobrado"] = True
-    gravar_pedido(sid, pedido)
-    print(json.dumps({
+    comum.gravar_sessao(sid, s)
+    responder({
         "decision": "block",
         "reason": "[estimar-tokens] Modo estimativa ligado: antes de encerrar, rode "
-        f"`python3 {SCRIPTS}/comparar.py --sessao {sid}` e mostre ao usuário o estimado x realizado deste pedido.",
-    }, ensure_ascii=False))
+        f'`python3 "{SCRIPTS}/comparar.py" --sessao {sid}` e mostre ao usuário o estimado x realizado deste pedido.',
+    })
+
+
+def valor_opcao(args, nome):
+    if nome in args[:-1]:
+        return args[args.index(nome) + 1]
+    return None
 
 
 def main():
     args = sys.argv[1:] or ["status"]
     acao = args[0]
     if acao in ("on", "off", "status"):
-        sid = args[args.index("--sessao") + 1] if "--sessao" in args[:-1] else comum.sessao_atual()
+        sid = valor_opcao(args, "--sessao") or comum.sessao_atual()
         if not sid:
             sys.exit("Sessão não identificada. Use --sessao <id>.")
         if acao != "status":
             ligar(sid, acao == "on")
         print(estado(sid))
     elif acao == "config":
-        if len(args) > 1:
-            if args[1] not in ("on", "off"):
-                sys.exit("Use: modo.py config [on|off]")
-            configurar(args[1] == "on")
-        print(f"Novas sessões começam com o modo estimativa {'ligado' if inicia_ligado() else 'desligado'}.")
+        iniciar = args[1] if len(args) > 1 and not args[1].startswith("--") else None
+        cob, plano, modelo = (valor_opcao(args, n) for n in ("--cobranca", "--plano", "--modelo"))
+        if iniciar not in (None, "on", "off") or cob not in (None, "creditos", "premium"):
+            sys.exit("Use: modo.py config [on|off] [--cobranca creditos|premium] [--plano pro|pro+|max] [--modelo ID]")
+        c = comum.gravar_config(iniciar=iniciar, cobranca=cob, plano=plano and plano.lower(), modelo=modelo)
+        print(
+            f"Novas sessões começam com o modo estimativa {'ligado' if c.get('iniciar') == 'on' else 'desligado'}. "
+            f"Cobrança: {'premium requests' if c.get('cobranca') == 'premium' else 'AI Credits'}. "
+            f"Plano: {c.get('plano') or 'não informado'}. Modelo: {c.get('modelo') or comum.MODELO_PADRAO + ' (padrão)'}."
+        )
     elif acao == "hook-inicio":
         hook_inicio()
     elif acao == "hook-pedido":
@@ -194,7 +178,7 @@ def main():
     elif acao == "hook-parar":
         hook_parar()
     else:
-        sys.exit("Use: modo.py on | off | status [--sessao ID] | config [on|off]")
+        sys.exit("Use: modo.py on | off | status [--sessao ID] | config [...]")
 
 
 if __name__ == "__main__":

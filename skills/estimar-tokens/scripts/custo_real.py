@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Custo real (tokens e US$) de uma sessão do Claude Code, com exportação em Markdown.
+"""Custo real de uma sessão do Copilot (tokens, AI Credits e premium requests), com exportação em Markdown.
 
-Lê o registro da sessão em ~/.claude/projects e os dos subagentes dela, e soma
-o usage de cada resposta por modelo.
+Os tokens vêm do transcript que o hook agentStop informa (transcriptPath). O formato
+desse arquivo não é API estável do Copilot: se ele não trouxer contagem de tokens,
+o relatório diz isso e mostra só os premium requests, contados pelos prompts.
 
     custo_real.py                         # sessão atual, inteira
     custo_real.py --ultimos-min 30        # só os últimos 30 minutos
     custo_real.py --desde "2026-11-10 09:00" --md custo.md
-    custo_real.py --sessao <id>
+    custo_real.py --sessao <id> | --transcript <arquivo>
 """
 
 import argparse
@@ -20,26 +21,36 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import comum  # noqa: E402
 
-CAMPOS = ("entrada", "escrita_5m", "escrita_1h", "leitura", "saida")
+CAMPOS = ("entrada", "escrita", "leitura", "saida")
 
 
-def iso_utc(dt):
-    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
-
-
-def somar(arquivos, desde):
-    por_modelo = collections.defaultdict(lambda: collections.Counter())
-    for arq in arquivos:
-        for r in comum.respostas_com_modelo(arq, desde):
-            c = por_modelo[r["modelo"]]
-            c.update(comum.uso_detalhado(r["uso"]))
-            c["chamadas"] += 1
+def somar(transcript, desde=None, modelo_padrao=None):
+    """Uso por modelo: {modelo: Counter(entrada, escrita, leitura, saida, chamadas)}."""
+    por_modelo = collections.defaultdict(collections.Counter)
+    if not transcript:
+        return por_modelo
+    for r in comum.usos_do_transcript(transcript, desde):
+        c = por_modelo[r["modelo"] or modelo_padrao or comum.modelo_config()]
+        c.update(r["uso"])
+        c["chamadas"] += 1
     return por_modelo
+
+
+def total_usd(precos, por_modelo):
+    """Soma em US$; None se algum modelo não tiver preço por token."""
+    soma = 0.0
+    for modelo, c in por_modelo.items():
+        v = comum.custo_usd(precos, modelo, **{k: c[k] for k in CAMPOS})
+        if v is None:
+            return None
+        soma += v
+    return soma
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--sessao", help="ID da sessão (padrão: a atual)")
+    ap.add_argument("--transcript", help="arquivo de transcript (padrão: o que o hook gravou para a sessão)")
     ap.add_argument("--desde", help='início, hora local: "AAAA-MM-DD HH:MM"')
     ap.add_argument("--ultimos-min", type=int, help="só os últimos N minutos")
     ap.add_argument("--titulo", default="Custo real", help="título do relatório")
@@ -47,70 +58,61 @@ def main():
     a = ap.parse_args()
 
     sid = a.sessao or comum.sessao_atual()
-    if not sid:
-        sys.exit("Nenhuma sessão encontrada.")
-    principal, subagentes = comum.arquivos_da_sessao(sid)
-    if not principal:
-        sys.exit(f"Sessão {sid} não encontrada em {comum.PROJETOS}.")
+    sessao = comum.ler_sessao(sid) if sid else {}
+    transcript = a.transcript or sessao.get("transcript")
+    if not transcript:
+        sys.exit("Sem transcript para a sessão: ele é gravado pelo hook agentStop no fim da primeira resposta. Use --transcript <arquivo>.")
 
     desde = None
     if a.ultimos_min:
-        desde = iso_utc(datetime.fromtimestamp(time.time() - a.ultimos_min * 60))
+        desde = comum.iso_de(time.time() - a.ultimos_min * 60)
     elif a.desde:
         try:
-            desde = iso_utc(datetime.strptime(a.desde, "%Y-%m-%d %H:%M").astimezone())
+            desde = comum.iso_de(datetime.strptime(a.desde, "%Y-%m-%d %H:%M").astimezone().isoformat())
         except ValueError:
             sys.exit('Use --desde "AAAA-MM-DD HH:MM".')
 
     precos = comum.carregar_precos()
-    grupos = [("Conversa principal", somar(principal, desde))]
-    if subagentes:
-        grupos.append((f"Subagentes ({len(subagentes)})", somar(subagentes, desde)))
-
+    por_modelo = somar(transcript, desde)
     periodo = "sessão inteira"
     if desde:
         periodo = "desde " + datetime.strptime(desde, "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).astimezone().strftime("%d/%m/%Y %H:%M")
     linhas = [
         f"# {a.titulo}",
         "",
-        f"- Sessão: `{sid}`",
+        f"- Sessão: `{sid or '—'}`",
+        f"- Transcript: `{transcript}`",
         f"- Período: {periodo}",
         f"- Gerado em: {time.strftime('%d/%m/%Y %H:%M')}",
         "",
-        "| Origem | Modelo | Chamadas | Entrada | Escrita cache | Leitura cache | Saída | Custo |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    total = collections.Counter()
-    total_usd = 0.0
-    sem_preco = set()
-    for nome, por_modelo in grupos:
+    if por_modelo:
+        linhas += [
+            "| Modelo | Chamadas | Entrada | Escrita cache | Leitura cache | Saída | AI Credits | US$ |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+        total = collections.Counter()
         for modelo, c in sorted(por_modelo.items(), key=lambda kv: -kv[1]["chamadas"]):
-            valor = comum.custo_usd(precos, modelo, **{k: c[k] for k in CAMPOS})
-            if valor is None:
-                sem_preco.add(modelo)
-            else:
-                total_usd += valor
+            v = comum.custo_usd(precos, modelo, **{k: c[k] for k in CAMPOS})
             total.update(c)
             linhas.append(
-                f"| {nome} | `{modelo}` | {c['chamadas']} | {comum.mil(c['entrada'])} | "
-                f"{comum.mil(c['escrita_5m'] + c['escrita_1h'])} | {comum.mil(c['leitura'])} | "
-                f"{comum.mil(c['saida'])} | {comum.usd(valor)} |"
+                f"| `{modelo}` | {c['chamadas']} | {comum.mil(c['entrada'])} | {comum.mil(c['escrita'])} | "
+                f"{comum.mil(c['leitura'])} | {comum.mil(c['saida'])} | {comum.cred(comum.creditos(precos, v))} | {comum.usd(v)} |"
             )
-    if not total["chamadas"]:
-        sys.exit("Nenhuma resposta no período.")
-    linhas += [
-        f"| **Total** | | **{total['chamadas']}** | **{comum.mil(total['entrada'])}** | "
-        f"**{comum.mil(total['escrita_5m'] + total['escrita_1h'])}** | **{comum.mil(total['leitura'])}** | "
-        f"**{comum.mil(total['saida'])}** | **{comum.usd(total_usd)}** |",
-        "",
-        f"Tokens novos (entrada + escrita no cache + saída): "
-        f"{comum.mil(total['entrada'] + total['escrita_5m'] + total['escrita_1h'] + total['saida'])}. "
-        f"Relidos do cache: {comum.mil(total['leitura'])}.",
-        "",
-        comum.AVISO_USD,
-    ]
-    if sem_preco:
-        linhas += ["", "Sem preço na tabela (fora do total): " + ", ".join(f"`{m}`" for m in sorted(sem_preco)) + "."]
+        soma = total_usd(precos, por_modelo)
+        linhas += [
+            f"| **Total** | **{total['chamadas']}** | **{comum.mil(total['entrada'])}** | **{comum.mil(total['escrita'])}** | "
+            f"**{comum.mil(total['leitura'])}** | **{comum.mil(total['saida'])}** | "
+            f"**{comum.cred(comum.creditos(precos, soma))}** | **{comum.usd(soma)}** |",
+        ]
+    else:
+        linhas.append("O transcript não trouxe contagem de tokens: AI Credits não podem ser medidos por aqui. Veja o painel de uso do GitHub.")
+    if not desde:
+        prompts = sessao.get("prompts", 0)
+        mult = comum.multiplicador(precos, comum.modelo_config())
+        linhas += ["", f"Premium requests (plano legado): {prompts} prompt(s) contados pelo hook × multiplicador "
+                   f"{comum.num(mult)} de `{comum.modelo_config()}` = **{comum.num(None if mult is None else prompts * mult)}**."]
+    linhas += ["", comum.AVISO]
     texto = "\n".join(linhas) + "\n"
     print(texto)
     if a.md:

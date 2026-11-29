@@ -1,0 +1,14 @@
+{
+  "name": "estimar-tokens",
+  "version": "2.0.0-copilot",
+  "description": "Estima o custo de cada etapa no Copilot do VS Code (AI Credits ou premium requests) antes de executá-la, para não estourar a franquia do mês.",
+  "author": {
+    "name": "Rodrigo Brito"
+  },
+  "homepage": "https://github.com/britors/estimar-tokens/tree/copilot-vscode",
+  "repository": "https://github.com/britors/estimar-tokens",
+  "license": "GPL-3.0-only",
+  "keywords": ["tokens", "custo", "ai-credits", "premium-requests", "planejamento"],
+  "skills": "skills/",
+  "hooks": "hooks.json"
+}
